@@ -1393,6 +1393,28 @@
   window.RTCSessionDescription = FausseRTCSessionDescription;
   window.RTCIceCandidate = FausseRTCIceCandidate;
 
+  // Diagnostic : si l'app a capturé la classe RTCPeerConnection NATIVE
+  // avant ce remplacement (son bundle se charge avant app.js), les PC que
+  // l'app crée sont natives et contournent la fausse classe — on compte
+  // alors les appels de leurs méthodes (le panneau ?debug=1 les affiche).
+  // Les enveloppes ne font que compter et délèguent à l'original.
+  (function sonderPcNative() {
+    try {
+      var proto = NativeRTCPeerConnection && NativeRTCPeerConnection.prototype;
+      if (!proto) return;
+      ['createOffer', 'createAnswer', 'setLocalDescription', 'setRemoteDescription', 'addTrack', 'close'].forEach(function (nom) {
+        var original = proto[nom];
+        if (typeof original !== 'function') return;
+        proto[nom] = function () {
+          try {
+            diagVideo['pcNatif_' + nom] = (diagVideo['pcNatif_' + nom] || 0) + 1;
+          } catch (e) {}
+          return original.apply(this, arguments);
+        };
+      });
+    } catch (e) {}
+  })();
+
   // L'init Supabase (config + CDN) tourne en arrière-plan : quand elle
   // aboutit, on installe le BroadcastChannel Realtime et on vide la file
   // des appels records.* ; sinon tout est rejeté avec l'erreur claire.
@@ -1855,6 +1877,15 @@
         dernierOnmsg: diagVideo.dernierOnmessage,
         errH: diagVideo.erreurHandler,
         pcCrees: diagVideo.pcCrees,
+        rtcNom: (window.RTCPeerConnection && window.RTCPeerConnection.name) || '?',
+        rtcEstFausse: window.RTCPeerConnection === FausseRTCPeerConnection,
+        pcNatif: {
+          createOffer: diagVideo.pcNatif_createOffer || 0,
+          setLocalDescription: diagVideo.pcNatif_setLocalDescription || 0,
+          setRemoteDescription: diagVideo.pcNatif_setRemoteDescription || 0,
+          addTrack: diagVideo.pcNatif_addTrack || 0,
+          close: diagVideo.pcNatif_close || 0,
+        },
       };
     } catch (e) {
       return { erreur: 'diag impossible' };
@@ -1879,7 +1910,8 @@
             '\nerreur=' + (e.erreur || 'aucune') +
             '\nveilleMoi=' + (e.veilleMoi || '?') + ' salons=' + e.veilleSalons + ' banniere=' + JSON.stringify(e.banniere) +
             '\nonmsgSet=' + e.onmsgSet + ' onmsg=' + e.onmsg + ' pcCrees=' + e.pcCrees + ' errH=' + (e.errH || 'aucune') +
-            '\ndernierOnmsg=' + JSON.stringify(e.dernierOnmsg);
+            '\ndernierOnmsg=' + JSON.stringify(e.dernierOnmsg) +
+            '\nrtc=' + e.rtcNom + ' rtcFausse=' + e.rtcEstFausse + ' pcNatif=' + JSON.stringify(e.pcNatif);
         } catch (err) {}
       }, 1000);
     } catch (e) {}
