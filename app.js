@@ -734,6 +734,14 @@
     console.info('[KLASS] Signalisation vidéo : BroadcastChannel → Supabase Realtime.');
   }
 
+  // Registre des canaux Realtime PARTAGÉS (un seul abonnement Supabase
+  // par salon) : sans lui, le canal vidéo de l'app et le canal d'écoute
+  // (« ombre ») du même salon s'abonnaient chacun de leur côté et le
+  // second abonnement revenait CLOSED — l'app basculait alors sur le
+  // natif pendant que l'ombre restait sur Realtime, et l'appel entrant
+  // n'arrivait jamais chez l'autre.
+  var canauxRealtimePartages = {};
+
   // estOmbre : canal d'écoute d'appels entrants (section 8) — écoute
   // seule, ne touche jamais au contexte vidéo ni à l'association peer.
   function KlassBroadcastChannel(name, estOmbre) {
@@ -747,6 +755,7 @@
     this._transport = null; // 'realtime' | 'native'
     this._chaineRealtime = null;
     this._chaineNative = null;
+    this._entreePartagee = null; // entrée du registre partagé (si Realtime)
     this._livraison = Promise.resolve(); // sérialise la livraison entrante
     if (!this._ombre && this.name.indexOf('klass-video-') === 0) {
       contexteVideo.nomRoom = this.name;
@@ -808,8 +817,8 @@
           diagVideo.dernierEnvoi = { type: data.type, from: data.from || null, to: data.to || null, ts: Date.now() };
         }
       } catch (e) {}
-      if (this._transport === 'realtime' && this._abonne && this._chaineRealtime) {
-        this._chaineRealtime
+      if (this._transport === 'realtime' && this._abonne && this._entreePartagee && this._entreePartagee.canal) {
+        this._entreePartagee.canal
           .send({ type: 'broadcast', event: 'message', payload: data })
           .catch(function (e) {
             console.error('[KLASS] Envoi de la signalisation impossible :', e);
@@ -830,12 +839,7 @@
       this._fileSortie = [];
       var idx = instancesCanaux.indexOf(this);
       if (idx !== -1) instancesCanaux.splice(idx, 1);
-      if (this._chaineRealtime) {
-        try {
-          clientRealtime.removeChannel(this._chaineRealtime);
-        } catch (e) {}
-        this._chaineRealtime = null;
-      }
+      this._detacherPartage();
       if (this._chaineNative) {
         try {
           this._chaineNative.close();
@@ -852,42 +856,83 @@
       }
       try {
         var nomCanal = 'klass-bc-' + encodeURIComponent(this.name);
-        var canal = clientRealtime.channel(nomCanal, {
-          config: { broadcast: { self: false } }, // ne pas se renvoyer ses messages
-        });
-        this._chaineRealtime = canal;
+        var entree = canauxRealtimePartages[nomCanal];
+        if (!entree) {
+          entree = { nom: nomCanal, canal: null, abonnes: [], statut: 'attente' };
+          canauxRealtimePartages[nomCanal] = entree;
+          var canal = clientRealtime.channel(nomCanal, {
+            config: { broadcast: { self: false } }, // ne pas se renvoyer ses messages
+          });
+          entree.canal = canal;
+          canal.on('broadcast', { event: 'message' }, function (msg) {
+            var payload = msg && msg.payload;
+            entree.abonnes.slice().forEach(function (inst) {
+              inst._livrer(payload);
+            });
+          });
+          canal.subscribe(function (statut) {
+            diagVideo.statutSubscribe = statut;
+            if (statut === 'SUBSCRIBED') {
+              entree.statut = 'abonne';
+              entree.abonnes.slice().forEach(function (inst) {
+                if (inst._ferme) return;
+                inst._abonne = true;
+                inst._viderFileSortie();
+              });
+            } else if (statut === 'CHANNEL_ERROR' || statut === 'TIMED_OUT' || statut === 'CLOSED') {
+              console.error(
+                '[KLASS] Signalisation Realtime indisponible (' + statut + ') : repli sur BroadcastChannel natif (même navigateur).'
+              );
+              entree.statut = 'natif';
+              entree.abonnes.slice().forEach(function (inst) {
+                if (!inst._ferme) inst._basculerNatif();
+              });
+            }
+          });
+          // Sécurité : si l'abonnement ne répond jamais (ni SUBSCRIBED ni
+          // erreur), ne pas laisser les messages en file indéfiniment : au
+          // bout de 8 s, basculer sur le natif (même navigateur) pour que
+          // l'appel parte quand même.
+          setTimeout(function () {
+            if (entree.statut === 'attente') {
+              console.error('[KLASS] Signalisation Realtime : abonnement sans réponse après 8 s : repli sur BroadcastChannel natif (même navigateur).');
+              entree.statut = 'natif';
+              entree.abonnes.slice().forEach(function (inst) {
+                if (!inst._ferme) inst._basculerNatif();
+              });
+            }
+          }, 8000);
+        }
+        this._entreePartagee = entree;
+        if (entree.abonnes.indexOf(this) === -1) entree.abonnes.push(this);
         this._transport = 'realtime';
         diagVideo.transport = 'realtime';
-        canal.on('broadcast', { event: 'message' }, function (msg) {
-          self._livrer(msg && msg.payload);
-        });
-        canal.subscribe(function (statut) {
-          if (self._ferme) return;
-          diagVideo.statutSubscribe = statut;
-          if (statut === 'SUBSCRIBED') {
-            self._abonne = true;
-            self._viderFileSortie();
-          } else if (statut === 'CHANNEL_ERROR' || statut === 'TIMED_OUT' || statut === 'CLOSED') {
-            console.error(
-              '[KLASS] Signalisation Realtime indisponible (' + statut + ') : repli sur BroadcastChannel natif (même navigateur).'
-            );
-            self._basculerNatif();
-          }
-        });
-        // Sécurité : si l'abonnement ne répond jamais (ni SUBSCRIBED ni
-        // erreur), ne pas laisser les messages en file indéfiniment : au
-        // bout de 8 s, basculer sur le natif (même navigateur) pour que
-        // l'appel parte quand même.
-        setTimeout(function () {
-          if (self._ferme) return;
-          if (self._transport === 'realtime' && !self._abonne) {
-            console.error('[KLASS] Signalisation Realtime : abonnement sans réponse après 8 s : repli sur BroadcastChannel natif (même navigateur).');
-            self._basculerNatif();
-          }
-        }, 8000);
+        if (entree.statut === 'abonne') {
+          this._abonne = true;
+          this._viderFileSortie();
+        } else if (entree.statut === 'natif') {
+          this._basculerNatif();
+        }
+        // statut 'attente' : les messages partent en file jusqu'à SUBSCRIBED.
       } catch (e) {
         console.error('[KLASS] Signalisation Realtime impossible :', e);
         this._basculerNatif();
+      }
+    },
+    _detacherPartage: function () {
+      var entree = this._entreePartagee;
+      if (!entree) return;
+      this._entreePartagee = null;
+      var idx = entree.abonnes.indexOf(this);
+      if (idx !== -1) entree.abonnes.splice(idx, 1);
+      if (entree.abonnes.length === 0) {
+        delete canauxRealtimePartages[entree.nom];
+        if (entree.canal) {
+          try {
+            clientRealtime.removeChannel(entree.canal);
+          } catch (e) {}
+          entree.canal = null;
+        }
       }
     },
     _basculerNatif: function () {
@@ -896,12 +941,7 @@
       this._abonne = true;
       diagVideo.transport = 'native';
       diagVideo.statutSubscribe = 'NATIVE';
-      if (this._chaineRealtime) {
-        try {
-          clientRealtime.removeChannel(this._chaineRealtime);
-        } catch (e) {}
-        this._chaineRealtime = null;
-      }
+      this._detacherPartage();
       try {
         var natif = new NativeBroadcastChannel(this.name);
         this._chaineNative = natif;
@@ -1240,7 +1280,18 @@
         });
         sessionLiveKit.room = room;
         sessionLiveKit.nomRoom = nomRoom;
-        sessionLiveKit.promesseConnexion = room.connect(infos.url, infos.token);
+        // Délai maximum : sans lui, un WebSocket bloqué (proxy, réseau)
+        // laisse room.connect() pendre indéfiniment et l'appel ne part
+        // jamais, sans aucune erreur visible.
+        var connexion = room.connect(infos.url, infos.token);
+        sessionLiveKit.promesseConnexion = Promise.race([
+          connexion,
+          new Promise(function (resolve, reject) {
+            setTimeout(function () {
+              reject(new Error('Connexion vidéo trop lente : LiveKit injoignable depuis ce navigateur.'));
+            }, 15000);
+          }),
+        ]);
         return sessionLiveKit.promesseConnexion.then(function () {
           diagVideo.room = nomRoom;
           diagVideo.roomConnectee = true;
@@ -1252,7 +1303,7 @@
         sessionLiveKit.nomRoom = null;
         sessionLiveKit.promesseConnexion = null;
         var message =
-          e && e.message && e.message.toLowerCase().indexOf('token') !== -1
+          e && e.message && (e.message.toLowerCase().indexOf('token') !== -1 || e.message.indexOf('LiveKit') !== -1)
             ? e.message
             : 'Impossible de rejoindre la vidéo LiveKit. Vérifie ta connexion puis réessaie.';
         var err = new Error(message);
@@ -1993,6 +2044,75 @@
             r.chaineConnectionState = 'ERREUR: ' + String((e && e.message) || e);
           }
           diagVideo.testPc = JSON.stringify(r);
+          // Sonde réseau LiveKit : token + WebSocket (asynchrone, le
+          // panneau se rafraîchit chaque seconde).
+          try {
+            r.token = 'en cours…';
+            r.wss = 'en attente du token…';
+            diagVideo.testPc = JSON.stringify(r);
+            origFetch('/api/livekit-token', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ room: 'sonde', identity: 'sonde-test', name: 'Sonde' }),
+            }).then(function (res) {
+              r.token = 'HTTP ' + (res && res.status) + (res && res.ok ? '' : ' (échec)');
+              diagVideo.testPc = JSON.stringify(r);
+              if (!res || !res.ok) return null;
+              return res.json().catch(function () { return null; });
+            }).then(function (data) {
+              var url = data && (data.url || data.wsUrl || data.livekitUrl);
+              var token = data && (data.token || data.accessToken);
+              r.token = 'OK token=' + (token ? 'oui' : 'NON') + ' url=' + (url || 'manquante');
+              diagVideo.testPc = JSON.stringify(r);
+              if (!url) {
+                r.wss = 'pas d’URL';
+                diagVideo.testPc = JSON.stringify(r);
+                return;
+              }
+              r.wss = 'connexion…';
+              diagVideo.testPc = JSON.stringify(r);
+              var ws;
+              var fini = false;
+              var timer = setTimeout(function () {
+                if (fini) return;
+                fini = true;
+                r.wss = 'DÉLAI 10 s (wss bloqué ?)';
+                diagVideo.testPc = JSON.stringify(r);
+                try { ws.close(); } catch (e) {}
+              }, 10000);
+              try {
+                ws = new WebSocket(url);
+                ws.onopen = function () {
+                  if (fini) return;
+                  fini = true;
+                  clearTimeout(timer);
+                  r.wss = 'OUVERT (wss OK)';
+                  diagVideo.testPc = JSON.stringify(r);
+                  try { ws.close(); } catch (e) {}
+                };
+                ws.onerror = function () {
+                  if (fini) return;
+                  fini = true;
+                  clearTimeout(timer);
+                  r.wss = 'ERREUR (wss refusé/bloqué)';
+                  diagVideo.testPc = JSON.stringify(r);
+                };
+              } catch (e) {
+                if (!fini) {
+                  fini = true;
+                  clearTimeout(timer);
+                  r.wss = 'ERREUR: ' + String((e && e.message) || e);
+                  diagVideo.testPc = JSON.stringify(r);
+                }
+              }
+            }).catch(function (e) {
+              r.token = 'ERREUR: ' + String((e && e.message) || e);
+              diagVideo.testPc = JSON.stringify(r);
+            });
+          } catch (e) {
+            r.token = 'ERREUR SONDE: ' + String((e && e.message) || e);
+            diagVideo.testPc = JSON.stringify(r);
+          }
         } catch (e) {
           diagVideo.testPc = 'ERREUR SONDE: ' + String((e && e.message) || e);
         }
