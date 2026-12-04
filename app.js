@@ -2166,7 +2166,7 @@
               diagVideo.testPc = JSON.stringify(r);
               try { pcT0.close(); } catch (e) {}
             }).catch(function (e) {
-              r.t0_setLocal = 'ERREUR: ' + String((e && e.message) || e) + ' liveKit=' + diagVideo.liveKitEtape;
+              r.t0_setLocal = 'ERREUR: ' + String((e && e.message) || e) + ' stack=' + String((e && e.stack) || '').slice(0, 400) + ' liveKit=' + diagVideo.liveKitEtape;
               diagVideo.testPc = JSON.stringify(r);
               try { pcT0.close(); } catch (e) {}
             });
