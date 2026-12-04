@@ -670,6 +670,18 @@
   var NativeBroadcastChannel = window.BroadcastChannel;
   var clientRealtime = null; // client Supabase (pour les channels Realtime)
 
+  // État de diagnostic vidéo (lu par le panneau ?debug=1 et KLASS_DEBUG).
+  var diagVideo = {
+    transport: null,
+    statutSubscribe: null,
+    dernierEnvoi: null,
+    dernierRecu: null,
+    room: null,
+    roomConnectee: false,
+    pistesRecues: 0,
+    erreur: null,
+  };
+
   // Contexte vidéo partagé, appris en observant la signalisation :
   // - nomRoom : nom passé au BroadcastChannel (ex. klass-video-group-<id>)
   // - identiteLocale : le peer id de l'app (rn.current = Zy() = Date.now()-random)
@@ -749,6 +761,11 @@
     postMessage: function (data) {
       if (this._ferme || this._ombre) return; // écoute seule : jamais d'envoi
       apprendreDeSortant(this.name, data);
+      try {
+        if (data && typeof data === 'object') {
+          diagVideo.dernierEnvoi = { type: data.type, to: data.to || null, ts: Date.now() };
+        }
+      } catch (e) {}
       if (this._transport === 'realtime' && this._abonne && this._chaineRealtime) {
         this._chaineRealtime
           .send({ type: 'broadcast', event: 'message', payload: data })
@@ -796,21 +813,34 @@
         });
         this._chaineRealtime = canal;
         this._transport = 'realtime';
+        diagVideo.transport = 'realtime';
         canal.on('broadcast', { event: 'message' }, function (msg) {
           self._livrer(msg && msg.payload);
         });
         canal.subscribe(function (statut) {
           if (self._ferme) return;
+          diagVideo.statutSubscribe = statut;
           if (statut === 'SUBSCRIBED') {
             self._abonne = true;
             self._viderFileSortie();
-          } else if (statut === 'CHANNEL_ERROR' || statut === 'TIMED_OUT') {
+          } else if (statut === 'CHANNEL_ERROR' || statut === 'TIMED_OUT' || statut === 'CLOSED') {
             console.error(
               '[KLASS] Signalisation Realtime indisponible (' + statut + ') : repli sur BroadcastChannel natif (même navigateur).'
             );
             self._basculerNatif();
           }
         });
+        // Sécurité : si l'abonnement ne répond jamais (ni SUBSCRIBED ni
+        // erreur), ne pas laisser les messages en file indéfiniment : au
+        // bout de 8 s, basculer sur le natif (même navigateur) pour que
+        // l'appel parte quand même.
+        setTimeout(function () {
+          if (self._ferme) return;
+          if (self._transport === 'realtime' && !self._abonne) {
+            console.error('[KLASS] Signalisation Realtime : abonnement sans réponse après 8 s : repli sur BroadcastChannel natif (même navigateur).');
+            self._basculerNatif();
+          }
+        }, 8000);
       } catch (e) {
         console.error('[KLASS] Signalisation Realtime impossible :', e);
         this._basculerNatif();
@@ -820,6 +850,8 @@
       if (this._transport === 'native') return;
       this._transport = 'native';
       this._abonne = true;
+      diagVideo.transport = 'native';
+      diagVideo.statutSubscribe = 'NATIVE';
       if (this._chaineRealtime) {
         try {
           clientRealtime.removeChannel(this._chaineRealtime);
@@ -856,6 +888,11 @@
             return;
           }
           apprendreDEntrant(payload);
+          try {
+            if (payload && typeof payload === 'object') {
+              diagVideo.dernierRecu = { type: payload.type, from: payload.from || null, ts: Date.now() };
+            }
+          } catch (e) {}
           var evenement = { data: payload, type: 'message', target: self };
           var suite = Promise.resolve();
           if (self._onmessage) suite = suite.then(function () { return self._onmessage(evenement); });
@@ -1135,11 +1172,15 @@
           sessionLiveKit.nomRoom = null;
           sessionLiveKit.promesseConnexion = null;
           sessionLiveKit.pistesPubliees.clear();
+          diagVideo.room = null;
+          diagVideo.roomConnectee = false;
         });
         sessionLiveKit.room = room;
         sessionLiveKit.nomRoom = nomRoom;
         sessionLiveKit.promesseConnexion = room.connect(infos.url, infos.token);
         return sessionLiveKit.promesseConnexion.then(function () {
+          diagVideo.room = nomRoom;
+          diagVideo.roomConnectee = true;
           return room;
         });
       })
@@ -1153,6 +1194,7 @@
             : 'Impossible de rejoindre la vidéo LiveKit. Vérifie ta connexion puis réessaie.';
         var err = new Error(message);
         window.KLASS_LIVEKIT_ERROR = message;
+        diagVideo.erreur = message;
         console.error('[KLASS vidéo]', message, e);
         throw err;
       });
@@ -1263,6 +1305,7 @@
     }
     var msPiste = piste && piste.mediaStreamTrack;
     if (!msPiste) return;
+    diagVideo.pistesRecues++;
     try {
       // UN SEUL MediaStream combiné par PC : l'app lit streams[0] dans
       // ontrack et la tuile garde le même objet (les pistes ajoutées
@@ -1340,6 +1383,7 @@
         identiteLocale: contexteVideo.identiteLocale,
         derniereErreur: window.KLASS_LIVEKIT_ERROR || null,
         appelEntrant: veilleAppelsEtat(),
+        diag: diagEtat(),
       };
     },
     natif: {
@@ -1745,4 +1789,55 @@
       return { moi: null, salons: [], banniere: [] };
     }
   }
+
+  /* ------------------------------------------------------------------ */
+  /* 9. Panneau de diagnostic ?debug=1 (visible, pour les tests)        */
+  /* ------------------------------------------------------------------ */
+  // Affiche un petit panneau en bas à gauche avec l'état vidéo en direct
+  // (transport, abonnement, dernier signal envoyé/reçu, Room LiveKit,
+  // pistes reçues, erreurs, veille d'appels). Activé UNIQUEMENT si l'URL
+  // contient debug=1 : invisible pour les amis en usage normal.
+  function diagEtat() {
+    try {
+      return {
+        transport: diagVideo.transport,
+        subscribe: diagVideo.statutSubscribe,
+        envoi: diagVideo.dernierEnvoi,
+        recu: diagVideo.dernierRecu,
+        room: diagVideo.room,
+        roomOK: diagVideo.roomConnectee,
+        pcs: pcsVivantes.size,
+        pistes: diagVideo.pistesRecues,
+        erreur: window.KLASS_LIVEKIT_ERROR || diagVideo.erreur,
+        veilleMoi: veilleAppels.pseudoLocal,
+        veilleSalons: Object.keys(veilleAppels.canaux).length,
+        banniere: Object.keys(veilleAppels.banniereParSalon),
+      };
+    } catch (e) {
+      return { erreur: 'diag impossible' };
+    }
+  }
+
+  function installerPanneauDiag() {
+    try {
+      if (location.search.indexOf('debug=1') === -1) return;
+      var d = document.createElement('div');
+      d.id = 'klass-debug-panel';
+      d.style.cssText = 'position:fixed;left:8px;bottom:8px;z-index:99997;max-width:48vw;background:rgba(0,0,0,.82);color:#4ade80;font-family:monospace;font-size:10px;line-height:1.5;padding:8px 10px;border-radius:8px;pointer-events:none;white-space:pre-wrap;word-break:break-word;';
+      d.textContent = 'KLASS DEBUG…';
+      (document.body || document.documentElement).appendChild(d);
+      setInterval(function () {
+        try {
+          var e = diagEtat();
+          d.textContent =
+            'transport=' + (e.transport || '?') + ' sub=' + (e.subscribe || '?') +
+            '\nenvoi=' + JSON.stringify(e.envoi) + '\nrecu=' + JSON.stringify(e.recu) +
+            '\nroom=' + (e.room || '?') + ' roomOK=' + e.roomOK + ' pcs=' + e.pcs + ' pistes=' + e.pistes +
+            '\nerreur=' + (e.erreur || 'aucune') +
+            '\nveilleMoi=' + (e.veilleMoi || '?') + ' salons=' + e.veilleSalons + ' banniere=' + JSON.stringify(e.banniere);
+        } catch (err) {}
+      }, 1000);
+    } catch (e) {}
+  }
+  installerPanneauDiag();
 })();
