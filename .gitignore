@@ -1,0 +1,14 @@
+# Secrets locaux — ne jamais commiter
+.env.local
+.env
+# Config locale de secours (window.KLASS_CONFIG) — voir README
+/config.js
+# Dépendances
+node_modules/
+
+
+
+
+
+
+
