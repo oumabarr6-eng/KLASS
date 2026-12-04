@@ -1044,6 +1044,24 @@
     };
   };
 
+  // Définit une propriété d'état EN PROPRE sur l'instance. La chaîne de
+  // prototypes contient un accesseur en lecture seule « connectionState »
+  // (hérité de la classe native) qui fait échouer l'affectation directe
+  // `this.connectionState = ...` en mode strict (« Cannot set property
+  // connectionState of #<Object> which has only a getter ») — c'est ce
+  // qui tuait silencieusement chaque `new RTCPeerConnection` dans t0().
+  // defineProperty crée une propriété propre inscriptible qui masque
+  // l'accesseur du prototype ; les affectations ultérieures écrivent
+  // ensuite dessus sans erreur.
+  function definirProprietePropre(obj, nom, valeur) {
+    Object.defineProperty(obj, nom, {
+      value: valeur,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
   function FausseRTCPeerConnection(config) {
     this._config = config || {};
     this._pistesLocales = []; // MediaStreamTracks ajoutés via addTrack
@@ -1057,9 +1075,9 @@
     this.onicecandidate = null;
     this.ontrack = null;
     this.onconnectionstatechange = null;
-    this.connectionState = 'new';
-    this.iceConnectionState = 'new';
-    this.localDescription = null;
+    definirProprietePropre(this, 'connectionState', 'new');
+    definirProprietePropre(this, 'iceConnectionState', 'new');
+    definirProprietePropre(this, 'localDescription', null);
     // D'abord s'enregistrer (pour que la fermeture de l'ancienne PC du
     // même pair ne quitte pas la Room alors que celle-ci vient de naître),
     // puis associer le peer distant appris via la signalisation.
@@ -1957,6 +1975,22 @@
             try { pc.close(); } catch (e) {}
           } catch (e) {
             r.pc = 'ERREUR: ' + String((e && e.message) || e);
+          }
+          try {
+            var chaine = [];
+            var proto = FausseRTCPeerConnection.prototype;
+            while (proto) {
+              var d = Object.getOwnPropertyDescriptor(proto, 'connectionState');
+              chaine.push(
+                (proto.constructor && proto.constructor.name ? proto.constructor.name : '?') +
+                  ':' +
+                  (d ? (d.get ? 'getter' : 'data') : '-')
+              );
+              proto = Object.getPrototypeOf(proto);
+            }
+            r.chaineConnectionState = chaine.join(' > ');
+          } catch (e) {
+            r.chaineConnectionState = 'ERREUR: ' + String((e && e.message) || e);
           }
           diagVideo.testPc = JSON.stringify(r);
         } catch (e) {
