@@ -453,10 +453,36 @@
   }
 
   function executerRecords(sb, op, table, args) {
-    if (op === 'list') return listerRecords(sb, table, args);
-    if (op === 'create') return creerRecord(sb, table, args);
-    if (op === 'replace') return remplacerRecord(sb, table, args);
-    return supprimerRecord(sb, table, args);
+    var p;
+    if (op === 'list') p = listerRecords(sb, table, args);
+    else if (op === 'create') p = creerRecord(sb, table, args);
+    else if (op === 'replace') p = remplacerRecord(sb, table, args);
+    else p = supprimerRecord(sb, table, args);
+    if (table !== 'profiles') return p;
+    // §10 : mémoriser les profils vus + sauver la session à la création
+    // (ou à la modification du profil courant).
+    return p.then(function (res) {
+      try {
+        if (op === 'list' && res && Array.isArray(res.records)) {
+          profilsCharges = true;
+          listeProfilsComplete = res.records.length < 100;
+          for (var i = 0; i < res.records.length; i++) {
+            var rec = res.records[i];
+            if (rec && rec.value && rec.value.pseudo) memoriserProfil(rec.value, rec.id);
+          }
+        }
+        if (op === 'create' && args.value && args.value.pseudo) {
+          memoriserProfil(args.value, res && res.id);
+          sauverSession(args.value, res && res.id);
+        }
+        if (op === 'replace' && args.value && args.value.pseudo) {
+          memoriserProfil(args.value, args.id);
+          var s = lireSession();
+          if (s && s.id && s.id === args.id) sauverSession(args.value, args.id);
+        }
+      } catch (e) {}
+      return res;
+    });
   }
 
   // --- Opérations -------------------------------------------------------
@@ -2081,6 +2107,8 @@
         liveKit: diagVideo.liveKitEtape,
         appels: diagVideo.appels,
         errAppel: diagVideo.erreurAppel,
+        session: sessionDiag.sauvee || 'aucune',
+        restauration: sessionDiag.restauration || restaurationEtat,
         rtcNom: (window.RTCPeerConnection && window.RTCPeerConnection.name) || '?',
         rtcEstFausse: window.RTCPeerConnection === FausseRTCPeerConnection,
         pcNatif: {
@@ -2338,10 +2366,247 @@
             '\nrtc=' + e.rtcNom + ' rtcFausse=' + e.rtcEstFausse + ' pcNatif=' + JSON.stringify(e.pcNatif) +
             '\ntestPc=' + (e.testPc || '?') +
             '\nliveKit=' + (e.liveKit || '?') +
-            '\nappels=' + JSON.stringify(e.appels || {}) + ' errAppel=' + (e.errAppel || 'aucune');
+            '\nappels=' + JSON.stringify(e.appels || {}) + ' errAppel=' + (e.errAppel || 'aucune') +
+            '\nsession=' + (e.session || '?') + ' restauration=' + (e.restauration || '?');
         } catch (err) {}
       }, 1000);
     } catch (e) {}
   }
+  /* ------------------------------------------------------------------ */
+  /* 10. Reconnexion automatique (session locale)                        */
+  /* ------------------------------------------------------------------ */
+  // Le HTML de KLASS ne sauvegarde pas la session : à chaque retour sur
+  // le site, l'appli repart sur l'onboarding et l'utilisateur doit
+  // retaper son pseudo. Ce module mémorise le profil connecté dans le
+  // localStorage de CE navigateur et rejoue l'onboarding à sa place au
+  // retour : source → thème → pseudo → « Commencer ». L'appli retrouve
+  // alors le profil existant (même pseudo, même numéro) et reconnecte,
+  // sans rien créer. Rien n'est envoyé au serveur : la session reste
+  // locale, un autre navigateur ou téléphone n'est pas reconnecté.
+  // Sécurité : avant de rejouer, on vérifie que le profil existe
+  // toujours dans la base avec le MÊME numéro ; sinon on efface la
+  // session et on laisse l'utilisateur faire l'onboarding à la main
+  // (jamais de création automatique d'un nouveau profil).
+  var CLE_SESSION = 'klass-session-v1';
+  var THEMES_NOMS = { violet: 'Violet Rose', ciel: 'Bleu Ciel', menthe: 'Vert Menthe', sunset: 'Orange Sunset', bonbon: 'Rose Bonbon', noir: 'Noir Premium' };
+  var profilsConnus = {}; // pseudo minuscule -> {pseudo, number, source, theme, lang, id}
+  var profilsCharges = false;
+  var listeProfilsComplete = true;
+  var sessionDiag = { sauvee: null, restauration: 'en attente' };
+  var restaurationEtat = 'en attente';
+  var restaurationDemarree = false;
+
+  function lireSession() {
+    try {
+      var brut = window.localStorage.getItem(CLE_SESSION);
+      if (!brut) return null;
+      var s = JSON.parse(brut);
+      if (!s || !s.pseudo || !s.number) return null;
+      return s;
+    } catch (e) { return null; }
+  }
+
+  function sauverSession(profil, id) {
+    try {
+      if (!profil || !profil.pseudo || !profil.number) return;
+      window.localStorage.setItem(CLE_SESSION, JSON.stringify({
+        pseudo: profil.pseudo, number: profil.number,
+        source: profil.source || null, theme: profil.theme || null,
+        lang: profil.lang || null, id: id || null, sauveLe: Date.now(),
+      }));
+      sessionDiag.sauvee = profil.pseudo + ' ' + profil.number;
+    } catch (e) {}
+  }
+
+  function effacerSession() {
+    try { window.localStorage.removeItem(CLE_SESSION); } catch (e) {}
+    sessionDiag.sauvee = null;
+  }
+
+  function memoriserProfil(profil, id) {
+    try {
+      if (!profil || !profil.pseudo) return;
+      profilsConnus[String(profil.pseudo).toLowerCase()] = {
+        pseudo: profil.pseudo, number: profil.number || null,
+        source: profil.source || null, theme: profil.theme || null,
+        lang: profil.lang || null, id: id || null,
+      };
+    } catch (e) {}
+  }
+
+  // Le toast « Bienvenue, … Ton numéro : … » est le seul signal fiable
+  // d'une connexion à un profil EXISTANT (pas de create dans ce cas).
+  var MOTIF_BIENVENUE = /Bienvenue(?: sur KLASS)?,?\s+([^.,]+?)\s*\.\s*Ton num[eé]ro\s*(?::|est)\s*(O\d+)/i;
+  function surToastBienvenue(pseudo, numero) {
+    // La liste des profils se rafraîchit toutes les 3 s : attendre un peu
+    // que le cache contienne le profil complet (source, thème, langue).
+    var essais = 0;
+    var verifier = function () {
+      essais++;
+      var p = profilsConnus[String(pseudo).toLowerCase()];
+      if (p && p.number === numero) { sauverSession(p, p.id); return; }
+      if (essais < 20) { setTimeout(verifier, 500); return; }
+      sauverSession({ pseudo: pseudo, number: numero }, null);
+    };
+    verifier();
+  }
+
+  function installerObservateurToasts() {
+    try {
+      if (!('MutationObserver' in window) || !document.body) return;
+      var obs = new MutationObserver(function (mutations) {
+        for (var i = 0; i < mutations.length; i++) {
+          var noeuds = mutations[i].addedNodes;
+          for (var j = 0; j < noeuds.length; j++) {
+            var n = noeuds[j];
+            if (!n || n.nodeType !== 1) continue;
+            var texte = n.textContent || '';
+            if (texte.indexOf('Bienvenue') === -1) continue;
+            var m = MOTIF_BIENVENUE.exec(texte);
+            if (m) surToastBienvenue(m[1].trim(), m[2].toUpperCase());
+          }
+        }
+      });
+      obs.observe(document.body, { childList: true, subtree: true });
+    } catch (e) {}
+  }
+  installerObservateurToasts();
+
+  // --- Restauration automatique -------------------------------------------
+  function texteNormalise(s) { return String(s || '').trim().toLowerCase(); }
+
+  function boutonsVisibles() {
+    var tous = Array.prototype.slice.call(document.querySelectorAll('button'));
+    return tous.filter(function (b) { return b.offsetParent !== null; });
+  }
+
+  function boutonParTexte(textes) {
+    var boutons = boutonsVisibles();
+    for (var i = 0; i < boutons.length; i++) {
+      var t = texteNormalise(boutons[i].textContent);
+      for (var j = 0; j < textes.length; j++) {
+        if (t.indexOf(texteNormalise(textes[j])) !== -1) return boutons[i];
+      }
+    }
+    return null;
+  }
+
+  function trouverTitre(texte) {
+    var titres = document.querySelectorAll('h1, h2');
+    for (var i = 0; i < titres.length; i++) {
+      if (titres[i].offsetParent !== null && (titres[i].textContent || '').indexOf(texte) !== -1) return titres[i];
+    }
+    return null;
+  }
+
+  function entreePseudo() {
+    var entrees = document.querySelectorAll('input');
+    for (var i = 0; i < entrees.length; i++) {
+      if (entrees[i].offsetParent !== null) return entrees[i];
+    }
+    return null;
+  }
+
+  function etapeOnboarding() {
+    if (trouverTitre('Où as-tu entendu parler de KLASS')) return 1;
+    if (trouverTitre('Choisis ton thème')) return 2;
+    if (entreePseudo()) return 3;
+    return 0;
+  }
+
+  function dejaConnecte() {
+    // La barre de navigation principale n'existe que quand on est connecté.
+    return !!boutonParTexte(['Messages', 'Groupes', 'Profil']);
+  }
+
+  function premierBoutonSource() {
+    var sources = ['Un ami', 'En classe', 'TikTok', 'Instagram', 'Snapchat', 'Autre', 'A friend', 'At school', 'Other'];
+    return boutonParTexte(sources);
+  }
+
+  function remplirEntreeReact(entree, valeur) {
+    try {
+      var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      setter.call(entree, valeur);
+      entree.dispatchEvent(new Event('input', { bubbles: true }));
+    } catch (e) {}
+  }
+
+  function restaurerSession() {
+    if (restaurationDemarree) return;
+    restaurationDemarree = true;
+    var session = lireSession();
+    if (!session) { restaurationEtat = 'pas de session'; sessionDiag.restauration = restaurationEtat; return; }
+    restaurationEtat = 'en cours';
+    sessionDiag.restauration = restaurationEtat;
+    var debut = Date.now();
+    var etapeFaite = { 1: false, 2: false, 3: false };
+    var attenteFinEtape3 = 0;
+    var timer = setInterval(function () {
+      try {
+        if (dejaConnecte()) { terminer('ok'); return; }
+        if (Date.now() - debut > 45000) { terminer('abandonnee'); return; }
+        // Vérifier que le profil sauvé existe toujours, avec le même numéro.
+        if (!profilsCharges) return; // la liste des profils charge encore
+        var p = profilsConnus[String(session.pseudo).toLowerCase()];
+        if (listeProfilsComplete && (!p || p.number !== session.number)) {
+          effacerSession();
+          terminer('abandonnee');
+          return;
+        }
+        var etape = etapeOnboarding();
+        if (etape === 0) return; // l'appli charge encore
+        if (etape === 1 && !etapeFaite[1]) {
+          var cont = boutonParTexte(['Continuer', 'Continue']);
+          if (cont && !cont.disabled) { terminer('abandonnee'); return; } // l'utilisateur a déjà choisi
+          var btnSource = session.source ? boutonParTexte([session.source]) : null;
+          if (!btnSource) btnSource = premierBoutonSource();
+          if (!btnSource) return;
+          btnSource.click();
+          etapeFaite[1] = true;
+          setTimeout(function () {
+            var c = boutonParTexte(['Continuer', 'Continue']);
+            if (c && !c.disabled) c.click();
+          }, 400);
+          return;
+        }
+        if (etape === 2 && !etapeFaite[2]) {
+          var nomTheme = session.theme ? (THEMES_NOMS[session.theme] || session.theme) : null;
+          if (nomTheme) { var bt = boutonParTexte([nomTheme]); if (bt) bt.click(); }
+          etapeFaite[2] = true;
+          setTimeout(function () {
+            var c = boutonParTexte(['Continuer', 'Continue']);
+            if (c && !c.disabled) c.click();
+          }, 400);
+          return;
+        }
+        if (etape === 3 && !etapeFaite[3]) {
+          var entree = entreePseudo();
+          if (!entree) return;
+          if (entree.value && entree.value.trim() !== '') { terminer('abandonnee'); return; } // l'utilisateur tape déjà
+          remplirEntreeReact(entree, session.pseudo);
+          if (entree.value !== session.pseudo) { terminer('abandonnee'); return; }
+          etapeFaite[3] = true;
+          attenteFinEtape3 = Date.now();
+          setTimeout(function () {
+            var c = boutonParTexte(['Commencer', 'Start']);
+            if (c && !c.disabled) c.click();
+          }, 400);
+          return;
+        }
+        if (etape === 3 && etapeFaite[3]) {
+          if (Date.now() - attenteFinEtape3 > 12000) terminer('abandonnee');
+          return;
+        }
+      } catch (e) { terminer('abandonnee'); }
+      function terminer(etat) {
+        clearInterval(timer);
+        restaurationEtat = etat;
+        sessionDiag.restauration = etat;
+      }
+    }, 500);
+  }
+  setTimeout(restaurerSession, 1500);
+
   installerPanneauDiag();
 })();
