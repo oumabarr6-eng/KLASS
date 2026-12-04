@@ -2134,6 +2134,21 @@
             r.tf_new = 'ERREUR: ' + String((e && e.message) || e);
             diagVideo.testPc = JSON.stringify(r);
           }
+          // Sonde prototype : décrit exactement ce qui se trouve sur le
+          // prototype de la fausse PC (donnée ou accesseur, et quoi).
+          try {
+            var protoInfo = {};
+            ['createOffer', 'setLocalDescription', 'setRemoteDescription', 'addTrack', 'onicecandidate', 'ontrack', 'connectionState'].forEach(function (nom) {
+              var d = Object.getOwnPropertyDescriptor(FausseRTCPeerConnection.prototype, nom);
+              protoInfo[nom] = d
+                ? ((d.get || d.set) ? ('accesseur get=' + (d.get ? 'oui' : 'non') + ' set=' + (d.set ? 'oui' : 'non')) : ('data ' + typeof d.value))
+                : 'absent';
+            });
+            r.proto = JSON.stringify(protoInfo);
+          } catch (e) {
+            r.proto = 'ERREUR: ' + String((e && e.message) || e);
+          }
+          diagVideo.testPc = JSON.stringify(r);
           // Sonde t0 : refait exactement la séquence de t0 (createOffer
           // puis setLocalDescription) en avant-plan — pour savoir si
           // l'await de t0 reprend ou reste bloqué.
