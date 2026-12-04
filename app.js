@@ -685,6 +685,7 @@
     dernierOnmessage: null,
     erreurHandler: null,
     pcCrees: 0,
+    testPc: null,
   };
 
   // Registre des canaux (pour la sonde de test du panneau ?debug=1).
@@ -1883,6 +1884,7 @@
         dernierOnmsg: diagVideo.dernierOnmessage,
         errH: diagVideo.erreurHandler,
         pcCrees: diagVideo.pcCrees,
+        testPc: diagVideo.testPc,
         rtcNom: (window.RTCPeerConnection && window.RTCPeerConnection.name) || '?',
         rtcEstFausse: window.RTCPeerConnection === FausseRTCPeerConnection,
         pcNatif: {
@@ -1933,6 +1935,35 @@
         }
       });
       (document.body || document.documentElement).appendChild(btn);
+      // Bouton de sonde nº2 : construit directement un MediaStream et une
+      // (fausse) RTCPeerConnection pour vérifier si le constructeur marche
+      // dans ce navigateur.
+      var btnPc = document.createElement('button');
+      btnPc.id = 'klass-debug-test-pc';
+      btnPc.textContent = 'TEST PC';
+      btnPc.style.cssText = 'position:fixed;right:8px;bottom:64px;z-index:99997;background:#0f766e;color:#fff;border:0;border-radius:999px;padding:10px 16px;font-weight:800;font-family:system-ui,sans-serif;cursor:pointer;';
+      btnPc.addEventListener('click', function () {
+        try {
+          var r = {};
+          try {
+            var ms = new MediaStream();
+            r.mediaStream = 'OK';
+          } catch (e) {
+            r.mediaStream = 'ERREUR: ' + String((e && e.message) || e);
+          }
+          try {
+            var pc = new RTCPeerConnection({});
+            r.pc = 'OK pcCrees=' + diagVideo.pcCrees + ' nom=' + (pc && pc.constructor && pc.constructor.name);
+            try { pc.close(); } catch (e) {}
+          } catch (e) {
+            r.pc = 'ERREUR: ' + String((e && e.message) || e);
+          }
+          diagVideo.testPc = JSON.stringify(r);
+        } catch (e) {
+          diagVideo.testPc = 'ERREUR SONDE: ' + String((e && e.message) || e);
+        }
+      });
+      (document.body || document.documentElement).appendChild(btnPc);
       setInterval(function () {
         try {
           var e = diagEtat();
@@ -1944,7 +1975,8 @@
             '\nveilleMoi=' + (e.veilleMoi || '?') + ' salons=' + e.veilleSalons + ' banniere=' + JSON.stringify(e.banniere) +
             '\nonmsgSet=' + e.onmsgSet + ' onmsg=' + e.onmsg + ' pcCrees=' + e.pcCrees + ' errH=' + (e.errH || 'aucune') +
             '\ndernierOnmsg=' + JSON.stringify(e.dernierOnmsg) +
-            '\nrtc=' + e.rtcNom + ' rtcFausse=' + e.rtcEstFausse + ' pcNatif=' + JSON.stringify(e.pcNatif);
+            '\nrtc=' + e.rtcNom + ' rtcFausse=' + e.rtcEstFausse + ' pcNatif=' + JSON.stringify(e.pcNatif) +
+            '\ntestPc=' + (e.testPc || '?');
         } catch (err) {}
       }, 1000);
     } catch (e) {}
