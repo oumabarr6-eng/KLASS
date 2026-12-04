@@ -1115,9 +1115,17 @@
     this._descriptionDistante = null;
     this._pairId = null;
     this._pairPseudo = 'Ami';
-    this.onicecandidate = null;
-    this.ontrack = null;
-    this.onconnectionstatechange = null;
+    // ATTENTION : onicecandidate / ontrack / onconnectionstatechange
+    // DOIVENT être des propriétés propres (defineProperty), pas des
+    // affectations simples. La chaîne de prototypes contient les
+    // accesseurs natifs de RTCPeerConnection : une affectation simple
+    // appelle le setter natif, qui accepte `null` mais lève
+    // « Cannot read properties of undefined (reading 'apply') » dès
+    // qu'on lui donne une fonction — c'est exactement ce qui tuait Tf()
+    // (donc l'offre) sans aucune erreur visible.
+    definirProprietePropre(this, 'onicecandidate', null);
+    definirProprietePropre(this, 'ontrack', null);
+    definirProprietePropre(this, 'onconnectionstatechange', null);
     definirProprietePropre(this, 'connectionState', 'new');
     definirProprietePropre(this, 'iceConnectionState', 'new');
     definirProprietePropre(this, 'localDescription', null);
