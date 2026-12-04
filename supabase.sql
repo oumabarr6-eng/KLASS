@@ -246,6 +246,23 @@ BEGIN
 END $$;
 
 -- ============================================================================
+-- 3b. PRIVILÈGES DE BASE (GRANT) — INDISPENSABLE
+-- ============================================================================
+-- Les politiques RLS seules NE SUFFISENT PAS : sans GRANT, Postgres refuse
+-- l'accès à la table avant même d'évaluer les politiques (erreur 42501
+-- « permission denied for table profiles », indice : GRANT SELECT, INSERT
+-- ON public.profiles TO anon). Les tables créées en SQL brut n'accordent
+-- rien à anon/authenticated par défaut — il faut ces GRANTs.
+-- Vérifié le 2026-12-03 : sans eux, même un SELECT anon échoue en 401.
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO anon, authenticated;
+-- Storage : l'API Storage évalue les politiques RLS sur storage.objects /
+-- storage.buckets avec le rôle appelant ; sans ces GRANTs, l'upload échoue
+-- de la même façon.
+GRANT SELECT, INSERT, UPDATE, DELETE ON storage.objects TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON storage.buckets TO anon, authenticated;
+
+-- ============================================================================
 -- 4. REALTIME
 -- ============================================================================
 -- Seuls les messages privés et les demandes d'abonnement passent par
