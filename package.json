@@ -1,0 +1,1 @@
+{"dependencies":{"livekit-server-sdk":"^2.20.1"},"description":"KLASS — site statique + fonctions serverless Vercel (config publique, tokens LiveKit)","engines":{"node":">=18"},"name":"klass","private":true,"version":"1.0.0"}
