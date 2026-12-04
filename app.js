@@ -687,6 +687,8 @@
     pcCrees: 0,
     testPc: null,
     liveKitEtape: null,
+    appels: null,
+    erreurAppel: null,
   };
 
   // Registre des canaux (pour la sonde de test du panneau ?debug=1).
@@ -1201,6 +1203,37 @@
       }
     },
   };
+
+  // Compteurs d'appels des méthodes de la fausse PC (diagnostic) : disent
+  // exactement jusqu'où l'app est allée (createOffer ? setLocalDescription ?)
+  // et quelle méthode a levé une erreur — l'app avale ces erreurs en silence.
+  ['createOffer', 'createAnswer', 'setLocalDescription', 'setRemoteDescription', 'addIceCandidate', 'addTrack', 'close'].forEach(function (nom) {
+    var original = FausseRTCPeerConnection.prototype[nom];
+    if (typeof original !== 'function') return;
+    FausseRTCPeerConnection.prototype[nom] = function () {
+      try {
+        diagVideo.appels = diagVideo.appels || {};
+        diagVideo.appels[nom] = (diagVideo.appels[nom] || 0) + 1;
+      } catch (e) {}
+      var resultat;
+      try {
+        resultat = original.apply(this, arguments);
+      } catch (e) {
+        try {
+          diagVideo.erreurAppel = nom + ': ' + String((e && e.message) || e);
+        } catch (e2) {}
+        throw e;
+      }
+      if (resultat && typeof resultat.then === 'function') {
+        resultat.catch(function (e) {
+          try {
+            diagVideo.erreurAppel = nom + ' (async): ' + String((e && e.message) || e);
+          } catch (e2) {}
+        });
+      }
+      return resultat;
+    };
+  });
 
   /* --- Session LiveKit (une seule Room partagée par salon) --- */
 
@@ -1962,6 +1995,8 @@
         pcCrees: diagVideo.pcCrees,
         testPc: diagVideo.testPc,
         liveKit: diagVideo.liveKitEtape,
+        appels: diagVideo.appels,
+        errAppel: diagVideo.erreurAppel,
         rtcNom: (window.RTCPeerConnection && window.RTCPeerConnection.name) || '?',
         rtcEstFausse: window.RTCPeerConnection === FausseRTCPeerConnection,
         pcNatif: {
@@ -2139,7 +2174,8 @@
             '\ndernierOnmsg=' + JSON.stringify(e.dernierOnmsg) +
             '\nrtc=' + e.rtcNom + ' rtcFausse=' + e.rtcEstFausse + ' pcNatif=' + JSON.stringify(e.pcNatif) +
             '\ntestPc=' + (e.testPc || '?') +
-            '\nliveKit=' + (e.liveKit || '?');
+            '\nliveKit=' + (e.liveKit || '?') +
+            '\nappels=' + JSON.stringify(e.appels || {}) + ' errAppel=' + (e.errAppel || 'aucune');
         } catch (err) {}
       }, 1000);
     } catch (e) {}
