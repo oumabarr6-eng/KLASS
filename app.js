@@ -2134,6 +2134,31 @@
             r.tf_new = 'ERREUR: ' + String((e && e.message) || e);
             diagVideo.testPc = JSON.stringify(r);
           }
+          // Sonde t0 : refait exactement la séquence de t0 (createOffer
+          // puis setLocalDescription) en avant-plan — pour savoir si
+          // l'await de t0 reprend ou reste bloqué.
+          try {
+            var pcT0 = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+            pcT0.onicecandidate = function () {};
+            pcT0.ontrack = function () {};
+            r.t0_new = 'OK';
+            pcT0.createOffer().then(function (offreT0) {
+              r.t0_createOffer = 'OK';
+              diagVideo.testPc = JSON.stringify(r);
+              return pcT0.setLocalDescription(offreT0);
+            }).then(function () {
+              r.t0_setLocal = 'OK liveKit=' + diagVideo.liveKitEtape;
+              diagVideo.testPc = JSON.stringify(r);
+              try { pcT0.close(); } catch (e) {}
+            }).catch(function (e) {
+              r.t0_setLocal = 'ERREUR: ' + String((e && e.message) || e) + ' liveKit=' + diagVideo.liveKitEtape;
+              diagVideo.testPc = JSON.stringify(r);
+              try { pcT0.close(); } catch (e) {}
+            });
+          } catch (e) {
+            r.t0_new = 'ERREUR: ' + String((e && e.message) || e);
+            diagVideo.testPc = JSON.stringify(r);
+          }
           // Sonde réseau LiveKit : token + WebSocket (asynchrone, le
           // panneau se rafraîchit chaque seconde).
           try {
