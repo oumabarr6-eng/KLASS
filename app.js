@@ -18,6 +18,14 @@
  *     LiveKit : UNE seule Room LiveKit par salon vidéo, les pistes locales
  *     (getUserMedia de l'app) y sont publiées, les pistes distantes sont
  *     renvoyées à l'app via ontrack, exactement comme le mesh le faisait.
+ *  4. Secours caméra/micro (section 2b) : si getUserMedia échoue (pas de
+ *     caméra, autorisation refusée), des pistes factices (vidéo noire +
+ *     audio silencieux) sont fournies pour que l'appel parte quand même
+ *     et que l'autre soit prévenu — sinon l'appel mourait en silence.
+ *  5. Appel entrant (section 8) : l'app n'a aucun signal d'appel entrant,
+ *     donc un appel ne sonnait jamais chez l'autre. Des canaux d'écoute
+ *     ("ombre") surveillent les salons vidéo des conversations et affichent
+ *     une bannière + une sonnerie quand quelqu'un appelle.
  *
  * Secrets : seule la clé ANON Supabase (publique) est utilisée, lue depuis
  * la config. Le token LiveKit est créé CÔTÉ SERVEUR (/api/livekit-token),
@@ -170,6 +178,66 @@
   // Marquer le rejet comme "lu" : l'erreur réelle est levée quand la vidéo
   // en a besoin (setLocalDescription), pas au chargement de la page.
   livekitPromise.catch(function () {});
+
+  /* ------------------------------------------------------------------ */
+  /* 2b. Secours caméra/micro : pistes factices si getUserMedia échoue   */
+  /* ------------------------------------------------------------------ */
+  // L'app poste le message "join" (celui qui prévient l'autre) UNIQUEMENT
+  // après un getUserMedia réussi. Sur un appareil sans caméra/micro (ou
+  // autorisation refusée), l'appel mourait donc en silence, sans jamais
+  // prévenir l'autre. Si la vraie capture échoue, on fournit des pistes
+  // factices (vidéo noire + audio silencieux) : l'appel part quand même,
+  // l'autre voit le participant arriver, et les toggles micro/caméra de
+  // l'app continuent de marcher. Dès qu'une vraie caméra est disponible,
+  // ce sont les vraies pistes qui sont utilisées (le secours ne se
+  // déclenche que sur échec).
+  function creerFluxFactice() {
+    var pistes = [];
+    try {
+      var canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 480;
+      var ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, 640, 480);
+      }
+      if (typeof canvas.captureStream === 'function') {
+        var fluxVideo = canvas.captureStream(1);
+        fluxVideo.getVideoTracks().forEach(function (t) { pistes.push(t); });
+      }
+    } catch (e) {}
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        var actx = new AC();
+        var dest = actx.createMediaStreamDestination();
+        dest.stream.getAudioTracks().forEach(function (t) { pistes.push(t); });
+      }
+    } catch (e) {}
+    return new MediaStream(pistes);
+  }
+
+  function installerSecoursMedia() {
+    try {
+      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        var vraiGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+        navigator.mediaDevices.getUserMedia = function (contraintes) {
+          return vraiGetUserMedia(contraintes).catch(function (e) {
+            console.warn(
+              '[KLASS vidéo] Caméra/micro indisponible (' +
+                (e && e.name ? e.name : 'erreur') +
+                ') : pistes factices utilisées, l’appel part quand même.'
+            );
+            return creerFluxFactice();
+          });
+        };
+      }
+    } catch (e) {
+      console.error('[KLASS vidéo] Impossible d’installer le secours média :', e);
+    }
+  }
+  installerSecoursMedia();
 
   /* ------------------------------------------------------------------ */
   /* 3. Shim window.fetch (installé SYNCHRONEMENT, en top-level)        */
@@ -452,7 +520,10 @@
         });
     }
     return etape.then(function () {
-      if (idExistant) return { id: idExistant };
+      if (idExistant) {
+        if (table === 'profiles' && valeur.pseudo) apprendrePseudoLocal(valeur.pseudo);
+        return { id: idExistant };
+      }
       var suite = Promise.resolve();
       if (table === 'profiles' && ligne.number) {
         suite = verifierNumeroLibre(sb, ligne.number, null);
@@ -487,6 +558,7 @@
             throw erreurSupabase(res.error);
           }
           var id = res.data.id;
+          if (table === 'profiles' && valeur.pseudo) apprendrePseudoLocal(valeur.pseudo);
           if (table === 'groups') {
             var membres = Array.isArray(valeur.members) ? valeur.members : [];
             return synchroniserMembresGroupe(sb, id, membres, false).then(function () {
@@ -520,6 +592,7 @@
           var membres = Array.isArray(valeur.members) ? valeur.members : [];
           return synchroniserMembresGroupe(sb, args.id, membres, true);
         }
+        if (table === 'profiles' && valeur.pseudo) apprendrePseudoLocal(valeur.pseudo);
       })
       .then(function () { return {}; });
   }
@@ -640,8 +713,11 @@
     console.info('[KLASS] Signalisation vidéo : BroadcastChannel → Supabase Realtime.');
   }
 
-  function KlassBroadcastChannel(name) {
+  // estOmbre : canal d'écoute d'appels entrants (section 8) — écoute
+  // seule, ne touche jamais au contexte vidéo ni à l'association peer.
+  function KlassBroadcastChannel(name, estOmbre) {
     this.name = String(name);
+    this._ombre = !!estOmbre;
     this._ferme = false;
     this._onmessage = null;
     this._auditeurs = new Set();
@@ -651,7 +727,7 @@
     this._chaineRealtime = null;
     this._chaineNative = null;
     this._livraison = Promise.resolve(); // sérialise la livraison entrante
-    if (this.name.indexOf('klass-video-') === 0) {
+    if (!this._ombre && this.name.indexOf('klass-video-') === 0) {
       contexteVideo.nomRoom = this.name;
     }
     this._demarrer();
@@ -671,7 +747,7 @@
       if (type === 'message') this._auditeurs.delete(fn);
     },
     postMessage: function (data) {
-      if (this._ferme) return;
+      if (this._ferme || this._ombre) return; // écoute seule : jamais d'envoi
       apprendreDeSortant(this.name, data);
       if (this._transport === 'realtime' && this._abonne && this._chaineRealtime) {
         this._chaineRealtime
@@ -775,6 +851,10 @@
       this._livraison = this._livraison
         .then(function () {
           if (self._ferme || payload === undefined) return;
+          if (self._ombre) {
+            gererSignalEntrantOmbre(self.name, payload);
+            return;
+          }
           apprendreDEntrant(payload);
           var evenement = { data: payload, type: 'message', target: self };
           var suite = Promise.resolve();
@@ -1239,6 +1319,7 @@
     function (client) {
       installerBroadcastChannel(client);
       installerSupabasePret(client);
+      demarrerVeilleAppels(client);
     },
     function (err) {
       console.error('[KLASS]', err && err.message ? err.message : err);
@@ -1258,6 +1339,7 @@
         pcs: pcsVivantes.size,
         identiteLocale: contexteVideo.identiteLocale,
         derniereErreur: window.KLASS_LIVEKIT_ERROR || null,
+        appelEntrant: veilleAppelsEtat(),
       };
     },
     natif: {
@@ -1265,4 +1347,402 @@
       BroadcastChannel: NativeBroadcastChannel,
     },
   };
+
+  /* ------------------------------------------------------------------ */
+  /* 8. Appel entrant : veille + sonnerie + bannière                    */
+  /* ------------------------------------------------------------------ */
+  // L'app n'a AUCUN signal d'appel entrant : le canal vidéo n'est créé
+  // que quand l'utilisateur ouvre lui-même le panneau vidéo, donc un
+  // appel ne "sonne" jamais chez l'autre. Cette section comble ce vide
+  // sans toucher au HTML : elle écoute en tâche de fond les salons vidéo
+  // des conversations de l'utilisateur (canaux "ombre", écoute seule) et
+  // affiche une bannière d'appel entrant + une sonnerie quand quelqu'un
+  // rejoint un de ces salons. Accepter la bannière ouvre la conversation
+  // puis la vidéo (clics dans l'interface de l'app).
+  //
+  // Tout est défensif (try/catch partout) : si la veille échoue, l'app
+  // continue de marcher exactement comme avant.
+
+  var veilleAppels = {
+    client: null,
+    pseudoLocal: null,
+    numeroLocal: null,
+    nomsGroupes: {}, // group_id -> nom
+    canaux: {}, // nomRoom -> { canal, pseudo, estGroupe, nomAffiche }
+    banniereParSalon: {}, // nomRoom -> { element, pseudo }
+    minuteurBalayage: null,
+    minuteurDecouverte: null,
+    sonnerie: null,
+    observeurToast: null,
+  };
+
+  // --- Apprendre qui est l'utilisateur ("moi") -------------------------
+  function apprendrePseudoLocal(pseudo, numero) {
+    try {
+      if (typeof pseudo === 'string' && pseudo.trim()) {
+        var p = pseudo.trim();
+        if (veilleAppels.pseudoLocal !== p) {
+          veilleAppels.pseudoLocal = p;
+          if (numero) veilleAppels.numeroLocal = numero;
+          console.info('[KLASS] Appel entrant : veille activée pour ' + p + '.');
+          rafraichirVeille();
+        } else if (numero && !veilleAppels.numeroLocal) {
+          veilleAppels.numeroLocal = numero;
+        }
+      }
+    } catch (e) {}
+  }
+
+  // Toast "Bienvenue, {pseudo}. Ton numéro : O..." affiché à chaque connexion.
+  function observerToastsBienvenue() {
+    if (veilleAppels.observeurToast || typeof MutationObserver === 'undefined') return;
+    try {
+      veilleAppels.observeurToast = new MutationObserver(function (mutations) {
+        try {
+          for (var i = 0; i < mutations.length; i++) {
+            var ajoutes = mutations[i].addedNodes || [];
+            for (var j = 0; j < ajoutes.length; j++) {
+              var noeud = ajoutes[j];
+              var texte = (noeud && noeud.textContent) || '';
+              var m = texte.match(/Bienvenue,\s*([^.]+?)\.\s*Ton numéro\s*:\s*(O6\d{5})/);
+              if (m) apprendrePseudoLocal(m[1], m[2]);
+            }
+          }
+        } catch (e) {}
+      });
+      veilleAppels.observeurToast.observe(document.body, { childList: true, subtree: true });
+    } catch (e) {}
+  }
+
+  // Balayage du DOM : la page Profil affiche "Ton numéro" suivi du numéro O.
+  function balayerNumeroDansDom() {
+    if (veilleAppels.pseudoLocal || !veilleAppels.client) return;
+    try {
+      var texte = (document.body && document.body.innerText) || '';
+      var idx = texte.indexOf('Ton numéro');
+      if (idx === -1) return;
+      var apres = texte.slice(idx, idx + 200);
+      var m = apres.match(/(O6\d{5})/);
+      if (!m) return;
+      var numero = m[1];
+      veilleAppels.client
+        .from('profiles')
+        .select('pseudo')
+        .eq('number', numero)
+        .maybeSingle()
+        .then(function (res) {
+          if (res.data && res.data.pseudo) apprendrePseudoLocal(res.data.pseudo, numero);
+        })
+        .catch(function () {});
+    } catch (e) {}
+  }
+
+  // --- Découverte des salons à surveiller ------------------------------
+  // Même formule que l'app : pseudos triés, joints par un tiret long.
+  function nomSalonDM(moi, autre) {
+    return 'klass-video-' + [moi, autre].sort().join('—');
+  }
+
+  function rafraichirVeille() {
+    var client = veilleAppels.client;
+    var moi = veilleAppels.pseudoLocal;
+    if (!client || !moi) return;
+    try {
+      var partenaires = {};
+      var groupes = {};
+      client
+        .from('follows')
+        .select('follower,following')
+        .then(function (res) {
+          var lignes = (res && res.data) || [];
+          lignes.forEach(function (l) {
+            if (l.follower === moi && l.following) partenaires[l.following] = true;
+            if (l.following === moi && l.follower) partenaires[l.follower] = true;
+          });
+          return client.from('group_members').select('group_id').eq('member', moi);
+        })
+        .then(function (res) {
+          var lignes = (res && res.data) || [];
+          lignes.forEach(function (l) { if (l.group_id) groupes[l.group_id] = true; });
+          return client.from('groups').select('id,name').eq('creator', moi);
+        })
+        .then(function (res) {
+          var lignes = (res && res.data) || [];
+          lignes.forEach(function (g) {
+            if (g.id) {
+              groupes[g.id] = true;
+              if (g.name) veilleAppels.nomsGroupes[g.id] = g.name;
+            }
+          });
+          Object.keys(partenaires).forEach(function (autre) {
+            if (autre === moi) return;
+            var nomRoom = nomSalonDM(moi, autre);
+            if (!veilleAppels.canaux[nomRoom]) {
+              veilleAppels.canaux[nomRoom] = {
+                canal: new KlassBroadcastChannel(nomRoom, true),
+                pseudo: autre,
+                estGroupe: false,
+                nomAffiche: autre,
+              };
+            }
+          });
+          Object.keys(groupes).forEach(function (gid) {
+            var nomRoom = 'klass-video-group-' + gid;
+            if (!veilleAppels.canaux[nomRoom]) {
+              veilleAppels.canaux[nomRoom] = {
+                canal: new KlassBroadcastChannel(nomRoom, true),
+                pseudo: null,
+                estGroupe: true,
+                nomAffiche: veilleAppels.nomsGroupes[gid] || 'Groupe',
+              };
+            }
+          });
+        })
+        .catch(function (e) {
+          console.error('[KLASS] Veille appels : découverte impossible :', e);
+        });
+    } catch (e) {}
+  }
+
+  // --- Signal entrant sur un canal d'écoute ----------------------------
+  function gererSignalEntrantOmbre(nomRoom, data) {
+    try {
+      if (!data || typeof data !== 'object') return;
+      var info = veilleAppels.canaux[nomRoom];
+      if (!info) return;
+      if (data.type === 'leave') {
+        cacherBanniere(nomRoom);
+        return;
+      }
+      if (data.type !== 'join' && data.type !== 'offer') return;
+      // Déjà dans ce salon : pas de bannière.
+      if (sessionLiveKit.nomRoom === nomRoom) return;
+      if (veilleAppels.banniereParSalon[nomRoom]) return;
+      var appelant = (typeof data.pseudo === 'string' && data.pseudo) || info.pseudo || 'Un ami';
+      if (appelant === veilleAppels.pseudoLocal) return;
+      afficherBanniere(nomRoom, appelant, info);
+    } catch (e) {}
+  }
+
+  // --- Bannière + sonnerie ----------------------------------------------
+  function echapperHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function afficherBanniere(nomRoom, appelant, info) {
+    try {
+      cacherBanniere(nomRoom);
+      var b = document.createElement('div');
+      b.setAttribute('data-klass-appel', nomRoom);
+      b.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:99999;max-width:92vw;background:linear-gradient(135deg,#7c3aed,#4f46e5);color:#fff;border-radius:16px;padding:12px 14px;box-shadow:0 10px 30px rgba(0,0,0,.35);font-family:system-ui,sans-serif;display:flex;align-items:center;gap:12px;';
+      var titre = info.estGroupe
+        ? 'Appel vidéo de groupe · ' + (info.nomAffiche || 'Groupe')
+        : 'Appel vidéo de ' + appelant;
+      var sousTitre = info.estGroupe
+        ? 'Quelqu’un a rejoint la vidéo du groupe.'
+        : 'Veut te parler en vidéo.';
+      b.innerHTML =
+        '<div style="flex:1;min-width:0"><div style="font-weight:800;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">📞 ' + echapperHtml(titre) + '</div>' +
+        '<div style="font-size:12px;opacity:.85">' + echapperHtml(sousTitre) + '</div></div>' +
+        '<button data-act="rejoindre" style="background:#22c55e;color:#fff;border:0;border-radius:999px;padding:9px 14px;font-weight:800;cursor:pointer">Rejoindre</button>' +
+        '<button data-act="refuser" style="background:rgba(255,255,255,.2);color:#fff;border:0;border-radius:999px;padding:9px 12px;font-weight:700;cursor:pointer">Refuser</button>';
+      b.addEventListener('click', function (ev) {
+        var t = ev.target && ev.target.getAttribute && ev.target.getAttribute('data-act');
+        if (t === 'rejoindre') rejoindreAppelDepuisBanniere(nomRoom, appelant, info);
+        else if (t === 'refuser') cacherBanniere(nomRoom);
+      });
+      (document.body || document.documentElement).appendChild(b);
+      veilleAppels.banniereParSalon[nomRoom] = { element: b, pseudo: appelant };
+      demarrerSonnerie();
+      try {
+        if (navigator.vibrate) navigator.vibrate([200, 100, 200, 100, 200]);
+      } catch (e) {}
+      setTimeout(function () { cacherBanniere(nomRoom); }, 45000);
+    } catch (e) {}
+  }
+
+  function cacherBanniere(nomRoom) {
+    try {
+      var entree = veilleAppels.banniereParSalon[nomRoom];
+      if (entree && entree.element && entree.element.parentNode) {
+        entree.element.parentNode.removeChild(entree.element);
+      }
+      delete veilleAppels.banniereParSalon[nomRoom];
+      if (Object.keys(veilleAppels.banniereParSalon).length === 0) arreterSonnerie();
+    } catch (e) {}
+  }
+
+  function demarrerSonnerie() {
+    try {
+      if (veilleAppels.sonnerie) return;
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      var ctx = new AC();
+      var gain = ctx.createGain();
+      gain.gain.value = 0.06;
+      gain.connect(ctx.destination);
+      var haut = true;
+      var osc = null;
+      var battement = setInterval(function () {
+        try {
+          if (osc) { try { osc.stop(); } catch (e) {} }
+          osc = ctx.createOscillator();
+          osc.type = 'sine';
+          osc.frequency.value = haut ? 880 : 659;
+          haut = !haut;
+          osc.connect(gain);
+          osc.start();
+        } catch (e) {}
+      }, 400);
+      veilleAppels.sonnerie = {
+        ctx: ctx,
+        battement: battement,
+        osc: function () { return osc; },
+      };
+    } catch (e) {}
+  }
+
+  function arreterSonnerie() {
+    try {
+      var s = veilleAppels.sonnerie;
+      veilleAppels.sonnerie = null;
+      if (!s) return;
+      clearInterval(s.battement);
+      try {
+        var o = s.osc();
+        if (o) o.stop();
+      } catch (e) {}
+      try { s.ctx.close(); } catch (e) {}
+    } catch (e) {}
+  }
+
+  // --- Rejoindre depuis la bannière : navigue dans l'app par clics -------
+  function cliquerBoutonParTexte(textes, delaiMaxMs) {
+    var debut = Date.now();
+    var delai = delaiMaxMs || 3000;
+    return new Promise(function (resolve) {
+      function correspond(el) {
+        try {
+          var txt = (el.textContent || '').trim();
+          var titre = el.getAttribute('title') || '';
+          var aria = el.getAttribute('aria-label') || '';
+          for (var j = 0; j < textes.length; j++) {
+            var t = textes[j];
+            if ((txt && txt.indexOf(t) !== -1) || (titre && titre.indexOf(t) !== -1) || (aria && aria.indexOf(t) !== -1)) return true;
+          }
+        } catch (e) {}
+        return false;
+      }
+      function essayer() {
+        try {
+          // Passe 1 : vrais boutons / liens.
+          var boutons = document.querySelectorAll('button, a, [role="button"]');
+          for (var i = 0; i < boutons.length; i++) {
+            if (correspond(boutons[i])) {
+              boutons[i].click();
+              resolve(true);
+              return;
+            }
+          }
+          // Passe 2 : élément le plus profond dont le texte exact correspond
+          // (lignes de conversation rendues en div par React).
+          var tous = document.querySelectorAll('body *');
+          var meilleur = null;
+          var meilleureProfondeur = -1;
+          for (var k = 0; k < tous.length; k++) {
+            var el = tous[k];
+            var txt = (el.textContent || '').trim();
+            var ok = false;
+            for (var j = 0; j < textes.length; j++) {
+              if (txt === textes[j]) { ok = true; break; }
+            }
+            if (!ok) continue;
+            var prof = 0;
+            var p = el;
+            while (p.parentNode) { prof++; p = p.parentNode; }
+            if (prof > meilleureProfondeur) { meilleureProfondeur = prof; meilleur = el; }
+          }
+          if (meilleur) {
+            meilleur.click();
+            resolve(true);
+            return;
+          }
+        } catch (e) {}
+        if (Date.now() - debut < delai) setTimeout(essayer, 300);
+        else resolve(false);
+      }
+      essayer();
+    });
+  }
+
+  function afficherMiniToast(message) {
+    try {
+      var t = document.createElement('div');
+      t.style.cssText = 'position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:99999;background:#111827;color:#fff;border-radius:999px;padding:10px 16px;font-family:system-ui,sans-serif;font-size:13px;box-shadow:0 6px 20px rgba(0,0,0,.3)';
+      t.textContent = message;
+      (document.body || document.documentElement).appendChild(t);
+      setTimeout(function () {
+        try {
+          if (t.parentNode) t.parentNode.removeChild(t);
+        } catch (e) {}
+      }, 5000);
+    } catch (e) {}
+  }
+
+  function rejoindreAppelDepuisBanniere(nomRoom, appelant, info) {
+    cacherBanniere(nomRoom);
+    var cible = info.estGroupe ? (info.nomAffiche || 'Groupe') : appelant;
+    var page = info.estGroupe ? 'Groupes' : 'Messages';
+    cliquerBoutonParTexte([page], 3000)
+      .then(function () {
+        return new Promise(function (r) { setTimeout(r, 600); });
+      })
+      .then(function () { return cliquerBoutonParTexte([cible], 4000); })
+      .then(function (trouve) {
+        if (!trouve) {
+          afficherMiniToast('Ouvre la conversation avec ' + cible + ' puis appuie sur la vidéo.');
+          return false;
+        }
+        return new Promise(function (r) { setTimeout(r, 600); });
+      })
+      .then(function (ok) {
+        if (ok === false) return;
+        return cliquerBoutonParTexte(['Appel vidéo sécurisée', 'Appel vidéo'], 4000);
+      })
+      .then(function (trouve) {
+        if (trouve === false) {
+          afficherMiniToast('Ouvre la vidéo avec le bouton caméra en haut de la conversation.');
+        }
+      })
+      .catch(function () {});
+  }
+
+  // --- Démarrage ---------------------------------------------------------
+  function demarrerVeilleAppels(client) {
+    try {
+      veilleAppels.client = client;
+      observerToastsBienvenue();
+      // Balayage DOM toutes les 3 s jusqu'à connaître "moi".
+      veilleAppels.minuteurDecouverte = setInterval(function () {
+        if (!veilleAppels.pseudoLocal) balayerNumeroDansDom();
+      }, 3000);
+      // Rafraîchir la liste des salons toutes les 30 s (nouveaux amis/groupes).
+      veilleAppels.minuteurBalayage = setInterval(function () { rafraichirVeille(); }, 30000);
+      rafraichirVeille();
+    } catch (e) {}
+  }
+
+  function veilleAppelsEtat() {
+    try {
+      return {
+        moi: veilleAppels.pseudoLocal,
+        salons: Object.keys(veilleAppels.canaux),
+        banniere: Object.keys(veilleAppels.banniereParSalon),
+      };
+    } catch (e) {
+      return { moi: null, salons: [], banniere: [] };
+    }
+  }
 })();
