@@ -680,6 +680,11 @@
     roomConnectee: false,
     pistesRecues: 0,
     erreur: null,
+    onmessageAssigne: false,
+    onmessageAppels: 0,
+    dernierOnmessage: null,
+    erreurHandler: null,
+    pcCrees: 0,
   };
 
   // Contexte vidéo partagé, appris en observant la signalisation :
@@ -749,8 +754,40 @@
     get onmessage() {
       return this._onmessage;
     },
+    // Le handler de l'app est enveloppé pour le diagnostic : on compte les
+    // appels et on note les rejets (l'app avale ses erreurs en silence
+    // avec catch{}, donc sans ça on ne verrait jamais où ça casse).
     set onmessage(fn) {
-      this._onmessage = typeof fn === 'function' ? fn : null;
+      if (typeof fn === 'function') {
+        diagVideo.onmessageAssigne = true;
+        var original = fn;
+        this._onmessage = function (evenement) {
+          diagVideo.onmessageAppels = (diagVideo.onmessageAppels || 0) + 1;
+          try {
+            var d = evenement && evenement.data;
+            diagVideo.dernierOnmessage =
+              d && typeof d === 'object'
+                ? { type: d.type, from: d.from || null, to: d.to || null }
+                : { type: typeof d };
+          } catch (e) {}
+          var resultat;
+          try {
+            resultat = original(evenement);
+          } catch (e) {
+            diagVideo.erreurHandler = String((e && e.message) || e);
+            throw e;
+          }
+          if (resultat && typeof resultat.catch === 'function') {
+            resultat.catch(function (e) {
+              diagVideo.erreurHandler = String((e && e.message) || e);
+              console.error('[KLASS] Handler onmessage de l’app rejeté :', e);
+            });
+          }
+          return resultat;
+        };
+      } else {
+        this._onmessage = null;
+      }
     },
     addEventListener: function (type, fn) {
       if (type === 'message' && typeof fn === 'function') this._auditeurs.add(fn);
@@ -763,7 +800,7 @@
       apprendreDeSortant(this.name, data);
       try {
         if (data && typeof data === 'object') {
-          diagVideo.dernierEnvoi = { type: data.type, to: data.to || null, ts: Date.now() };
+          diagVideo.dernierEnvoi = { type: data.type, from: data.from || null, to: data.to || null, ts: Date.now() };
         }
       } catch (e) {}
       if (this._transport === 'realtime' && this._abonne && this._chaineRealtime) {
@@ -1020,6 +1057,7 @@
     // même pair ne quitte pas la Room alors que celle-ci vient de naître),
     // puis associer le peer distant appris via la signalisation.
     pcsVivantes.add(this);
+    diagVideo.pcCrees = (diagVideo.pcCrees || 0) + 1;
     var pair = prendrePairEnAttente();
     if (pair) associerPcPair(this, pair.id, pair.pseudo);
   }
@@ -1812,6 +1850,11 @@
         veilleMoi: veilleAppels.pseudoLocal,
         veilleSalons: Object.keys(veilleAppels.canaux).length,
         banniere: Object.keys(veilleAppels.banniereParSalon),
+        onmsgSet: diagVideo.onmessageAssigne,
+        onmsg: diagVideo.onmessageAppels,
+        dernierOnmsg: diagVideo.dernierOnmessage,
+        errH: diagVideo.erreurHandler,
+        pcCrees: diagVideo.pcCrees,
       };
     } catch (e) {
       return { erreur: 'diag impossible' };
@@ -1834,7 +1877,9 @@
             '\nenvoi=' + JSON.stringify(e.envoi) + '\nrecu=' + JSON.stringify(e.recu) +
             '\nroom=' + (e.room || '?') + ' roomOK=' + e.roomOK + ' pcs=' + e.pcs + ' pistes=' + e.pistes +
             '\nerreur=' + (e.erreur || 'aucune') +
-            '\nveilleMoi=' + (e.veilleMoi || '?') + ' salons=' + e.veilleSalons + ' banniere=' + JSON.stringify(e.banniere);
+            '\nveilleMoi=' + (e.veilleMoi || '?') + ' salons=' + e.veilleSalons + ' banniere=' + JSON.stringify(e.banniere) +
+            '\nonmsgSet=' + e.onmsgSet + ' onmsg=' + e.onmsg + ' pcCrees=' + e.pcCrees + ' errH=' + (e.errH || 'aucune') +
+            '\ndernierOnmsg=' + JSON.stringify(e.dernierOnmsg);
         } catch (err) {}
       }, 1000);
     } catch (e) {}
