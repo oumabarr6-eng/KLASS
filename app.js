@@ -687,6 +687,9 @@
     pcCrees: 0,
   };
 
+  // Registre des canaux (pour la sonde de test du panneau ?debug=1).
+  var instancesCanaux = [];
+
   // Contexte vidéo partagé, appris en observant la signalisation :
   // - nomRoom : nom passé au BroadcastChannel (ex. klass-video-group-<id>)
   // - identiteLocale : le peer id de l'app (rn.current = Zy() = Date.now()-random)
@@ -747,6 +750,7 @@
     if (!this._ombre && this.name.indexOf('klass-video-') === 0) {
       contexteVideo.nomRoom = this.name;
     }
+    instancesCanaux.push(this);
     this._demarrer();
   }
 
@@ -823,6 +827,8 @@
       if (this._ferme) return;
       this._ferme = true;
       this._fileSortie = [];
+      var idx = instancesCanaux.indexOf(this);
+      if (idx !== -1) instancesCanaux.splice(idx, 1);
       if (this._chaineRealtime) {
         try {
           clientRealtime.removeChannel(this._chaineRealtime);
@@ -1900,6 +1906,33 @@
       d.style.cssText = 'position:fixed;left:8px;bottom:8px;z-index:99997;max-width:48vw;background:rgba(0,0,0,.82);color:#4ade80;font-family:monospace;font-size:10px;line-height:1.5;padding:8px 10px;border-radius:8px;pointer-events:none;white-space:pre-wrap;word-break:break-word;';
       d.textContent = 'KLASS DEBUG…';
       (document.body || document.documentElement).appendChild(d);
+      // Bouton de sonde : envoie un faux "join" d'un pair inventé DIRECTEMENT
+      // au canal vidéo de l'app, pour vérifier si son handler crée bien une PC.
+      var btn = document.createElement('button');
+      btn.id = 'klass-debug-test-join';
+      btn.textContent = 'TEST JOIN';
+      btn.style.cssText = 'position:fixed;right:8px;bottom:8px;z-index:99997;background:#7c3aed;color:#fff;border:0;border-radius:999px;padding:10px 16px;font-weight:800;font-family:system-ui,sans-serif;cursor:pointer;';
+      btn.addEventListener('click', function () {
+        try {
+          var cible = null;
+          for (var i = 0; i < instancesCanaux.length; i++) {
+            var inst = instancesCanaux[i];
+            if (!inst._ombre && !inst._ferme && inst.name.indexOf('klass-video-') === 0) {
+              cible = inst;
+              break;
+            }
+          }
+          if (!cible) {
+            diagVideo.erreurHandler = 'sonde : aucun canal vidéo de l’app';
+            return;
+          }
+          diagVideo.erreurHandler = null;
+          cible._livrer({ type: 'join', from: 'sonde-' + Date.now(), pseudo: 'Sonde' });
+        } catch (e) {
+          diagVideo.erreurHandler = 'sonde : ' + String((e && e.message) || e);
+        }
+      });
+      (document.body || document.documentElement).appendChild(btn);
       setInterval(function () {
         try {
           var e = diagEtat();
