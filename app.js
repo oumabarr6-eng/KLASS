@@ -1215,33 +1215,44 @@
   // Compteurs d'appels des méthodes de la fausse PC (diagnostic) : disent
   // exactement jusqu'où l'app est allée (createOffer ? setLocalDescription ?)
   // et quelle méthode a levé une erreur — l'app avale ces erreurs en silence.
+  // Méthodes d'origine, sauvées AVANT tout habillage : le SDK LiveKit,
+  // chargé en arrière-plan, peut écraser certaines méthodes du prototype
+  // (setLocalDescription) à son chargement — on les réinstalle après
+  // (voir §7, habillerMethodesFausses rappelé quand le SDK arrive).
+  var methodesFaussesOrigine = {};
   ['createOffer', 'createAnswer', 'setLocalDescription', 'setRemoteDescription', 'addIceCandidate', 'addTrack', 'close'].forEach(function (nom) {
-    var original = FausseRTCPeerConnection.prototype[nom];
-    if (typeof original !== 'function') return;
-    FausseRTCPeerConnection.prototype[nom] = function () {
-      try {
-        diagVideo.appels = diagVideo.appels || {};
-        diagVideo.appels[nom] = (diagVideo.appels[nom] || 0) + 1;
-      } catch (e) {}
-      var resultat;
-      try {
-        resultat = original.apply(this, arguments);
-      } catch (e) {
-        try {
-          diagVideo.erreurAppel = nom + ': ' + String((e && e.message) || e);
-        } catch (e2) {}
-        throw e;
-      }
-      if (resultat && typeof resultat.then === 'function') {
-        resultat.catch(function (e) {
-          try {
-            diagVideo.erreurAppel = nom + ' (async): ' + String((e && e.message) || e);
-          } catch (e2) {}
-        });
-      }
-      return resultat;
-    };
+    methodesFaussesOrigine[nom] = FausseRTCPeerConnection.prototype[nom];
   });
+  function habillerMethodesFausses() {
+    Object.keys(methodesFaussesOrigine).forEach(function (nom) {
+      var original = methodesFaussesOrigine[nom];
+      if (typeof original !== 'function') return;
+      FausseRTCPeerConnection.prototype[nom] = function () {
+        try {
+          diagVideo.appels = diagVideo.appels || {};
+          diagVideo.appels[nom] = (diagVideo.appels[nom] || 0) + 1;
+        } catch (e) {}
+        var resultat;
+        try {
+          resultat = original.apply(this, arguments);
+        } catch (e) {
+          try {
+            diagVideo.erreurAppel = nom + ': ' + String((e && e.message) || e);
+          } catch (e2) {}
+          throw e;
+        }
+        if (resultat && typeof resultat.then === 'function') {
+          resultat.catch(function (e) {
+            try {
+              diagVideo.erreurAppel = nom + ' (async): ' + String((e && e.message) || e);
+            } catch (e2) {}
+          });
+        }
+        return resultat;
+      };
+    });
+  }
+  habillerMethodesFausses();
 
   /* --- Session LiveKit (une seule Room partagée par salon) --- */
 
@@ -1297,6 +1308,37 @@
       });
   }
 
+  // Bascule temporaire vers les classes WebRTC NATIVES : le SDK LiveKit
+  // crée sa PC de transport via window.RTCPeerConnection et lui parle
+  // en natif (addEventListener, vraie négociation SDP) — la fausse PC
+  // n'a ni l'un ni l'autre, le SDK planterait dessus (« Cannot read
+  // properties of undefined (reading 'apply') » dans son setLocalDescription).
+  // On bascule le global le temps de la connexion à la Room, puis on
+  // remet la fausse (l'app ne crée ses PC que hors de cette fenêtre :
+  // l'offre ne part qu'après setLocalDescription, donc après la fin de
+  // la connexion). Compteur (et non booléen) : deux connexions
+  // simultanées ne doivent pas se remettre mutuellement la fausse trop tôt.
+  var basculesNativesEnCours = 0;
+  function basculerClassesWebRTCNatives(actif) {
+    try {
+      if (actif) {
+        basculesNativesEnCours++;
+        if (basculesNativesEnCours === 1) {
+          window.RTCPeerConnection = NativeRTCPeerConnection;
+          window.RTCSessionDescription = NativeRTCSessionDescription;
+          window.RTCIceCandidate = NativeRTCIceCandidate;
+        }
+      } else {
+        basculesNativesEnCours = Math.max(0, basculesNativesEnCours - 1);
+        if (basculesNativesEnCours === 0) {
+          window.RTCPeerConnection = FausseRTCPeerConnection;
+          window.RTCSessionDescription = FausseRTCSessionDescription;
+          window.RTCIceCandidate = FausseRTCIceCandidate;
+        }
+      }
+    } catch (e) {}
+  }
+
   function creerSessionLiveKit(lk, nomRoom, identite, nom) {
     var quitterDabord = sessionLiveKit.room
       ? quitterSessionLiveKit()
@@ -1305,7 +1347,16 @@
       .then(function () { diagVideo.liveKitEtape = 'token…'; return recupererTokenLiveKit(nomRoom, identite, nom); })
       .then(function (infos) {
         diagVideo.liveKitEtape = 'token ok, connect…';
-        var room = new lk.Room({ adaptiveStream: true, dynacast: true });
+        // Bascule vers les classes natives le temps de la connexion :
+        // la PC de transport du SDK est créée pendant connect().
+        basculerClassesWebRTCNatives(true);
+        var room;
+        try {
+          room = new lk.Room({ adaptiveStream: true, dynacast: true });
+        } catch (e) {
+          basculerClassesWebRTCNatives(false);
+          throw e;
+        }
         room.on(lk.RoomEvent.TrackSubscribed, pisteSouscrite);
         room.on(lk.RoomEvent.TrackUnsubscribed, pisteDesouscrite);
         room.on(lk.RoomEvent.ParticipantDisconnected, function (participant) {
@@ -1327,8 +1378,14 @@
         // Délai maximum : sans lui, un WebSocket bloqué (proxy, réseau)
         // laisse room.connect() pendre indéfiniment et l'appel ne part
         // jamais, sans aucune erreur visible.
-        var connexion = room.connect(infos.url, infos.token);
-        sessionLiveKit.promesseConnexion = Promise.race([
+        var connexion;
+        try {
+          connexion = room.connect(infos.url, infos.token);
+        } catch (e) {
+          basculerClassesWebRTCNatives(false);
+          throw e;
+        }
+        var promesseConnexion = Promise.race([
           connexion,
           new Promise(function (resolve, reject) {
             setTimeout(function () {
@@ -1336,6 +1393,14 @@
             }, 15000);
           }),
         ]);
+        // Remettre la fausse dès que la connexion aboutit ou échoue
+        // (y compris par le délai de 15 s) : la PC de transport du SDK
+        // est créée pendant connect(), donc couverte.
+        promesseConnexion.then(
+          function () { basculerClassesWebRTCNatives(false); },
+          function () { basculerClassesWebRTCNatives(false); }
+        );
+        sessionLiveKit.promesseConnexion = promesseConnexion;
         return sessionLiveKit.promesseConnexion.then(function () {
           diagVideo.room = nomRoom;
           diagVideo.roomConnectee = true;
@@ -1513,9 +1578,20 @@
   // (à l'appel vidéo), mais le remplacement doit être en place avant le
   // premier new RTCPeerConnection. Pas de fallback mesh.
   var NativeRTCPeerConnection = window.RTCPeerConnection;
+  var NativeRTCSessionDescription = window.RTCSessionDescription;
+  var NativeRTCIceCandidate = window.RTCIceCandidate;
   window.RTCPeerConnection = FausseRTCPeerConnection;
   window.RTCSessionDescription = FausseRTCSessionDescription;
   window.RTCIceCandidate = FausseRTCIceCandidate;
+
+  // Le SDK LiveKit charge en arrière-plan et peut écraser les méthodes
+  // de la fausse PC au chargement : on les réinstalle dès qu'il arrive.
+  if (typeof livekitPromise !== 'undefined' && livekitPromise && livekitPromise.then) {
+    livekitPromise.then(
+      function () { habillerMethodesFausses(); },
+      function () {}
+    );
+  }
 
   // Diagnostic : si l'app a capturé la classe RTCPeerConnection NATIVE
   // avant ce remplacement (son bundle se charge avant app.js), les PC que
