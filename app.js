@@ -2087,6 +2087,45 @@
             r.chaineConnectionState = 'ERREUR: ' + String((e && e.message) || e);
           }
           diagVideo.testPc = JSON.stringify(r);
+          // Sonde Tf : refait exactement les étapes de Tf() après le
+          // constructeur (onicecandidate, ontrack, createOffer) — c'est là
+          // que l'app s'arrête sans erreur visible.
+          try {
+            var pcTf = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+            r.tf_new = 'OK';
+            try {
+              pcTf.onicecandidate = function () {};
+              r.tf_onice = 'OK';
+            } catch (e) {
+              r.tf_onice = 'ERREUR: ' + String((e && e.message) || e);
+            }
+            try {
+              pcTf.ontrack = function () {};
+              r.tf_ontrack = 'OK';
+            } catch (e) {
+              r.tf_ontrack = 'ERREUR: ' + String((e && e.message) || e);
+            }
+            try {
+              var pOffre = pcTf.createOffer();
+              r.tf_createOffer = 'appelé';
+              diagVideo.testPc = JSON.stringify(r);
+              pOffre.then(function () {
+                r.tf_createOffer = 'OK';
+                diagVideo.testPc = JSON.stringify(r);
+                try { pcTf.close(); } catch (e) {}
+              }).catch(function (e) {
+                r.tf_createOffer = 'ERREUR ASYNC: ' + String((e && e.message) || e);
+                diagVideo.testPc = JSON.stringify(r);
+                try { pcTf.close(); } catch (e) {}
+              });
+            } catch (e) {
+              r.tf_createOffer = 'ERREUR SYNC: ' + String((e && e.message) || e);
+              diagVideo.testPc = JSON.stringify(r);
+            }
+          } catch (e) {
+            r.tf_new = 'ERREUR: ' + String((e && e.message) || e);
+            diagVideo.testPc = JSON.stringify(r);
+          }
           // Sonde réseau LiveKit : token + WebSocket (asynchrone, le
           // panneau se rafraîchit chaque seconde).
           try {
