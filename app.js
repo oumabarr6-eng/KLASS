@@ -686,6 +686,7 @@
     erreurHandler: null,
     pcCrees: 0,
     testPc: null,
+    liveKitEtape: null,
   };
 
   // Registre des canaux (pour la sonde de test du panneau ?debug=1).
@@ -1149,6 +1150,7 @@
     },
     setLocalDescription: function (description) {
       var self = this;
+      diagVideo.liveKitEtape = 'setLocalDescription';
       this._verifierOuverte();
       var d = description || this._descriptionLocaleEnAttente || null;
       this._descriptionLocale = d ? { type: d.type || '', sdp: d.sdp || '' } : null;
@@ -1259,8 +1261,9 @@
       ? quitterSessionLiveKit()
       : Promise.resolve();
     return quitterDabord
-      .then(function () { return recupererTokenLiveKit(nomRoom, identite, nom); })
+      .then(function () { diagVideo.liveKitEtape = 'token…'; return recupererTokenLiveKit(nomRoom, identite, nom); })
       .then(function (infos) {
+        diagVideo.liveKitEtape = 'token ok, connect…';
         var room = new lk.Room({ adaptiveStream: true, dynacast: true });
         room.on(lk.RoomEvent.TrackSubscribed, pisteSouscrite);
         room.on(lk.RoomEvent.TrackUnsubscribed, pisteDesouscrite);
@@ -1295,6 +1298,7 @@
         return sessionLiveKit.promesseConnexion.then(function () {
           diagVideo.room = nomRoom;
           diagVideo.roomConnectee = true;
+          diagVideo.liveKitEtape = 'connect ok';
           return room;
         });
       })
@@ -1309,6 +1313,7 @@
         var err = new Error(message);
         window.KLASS_LIVEKIT_ERROR = message;
         diagVideo.erreur = message;
+        diagVideo.liveKitEtape = 'ERREUR: ' + message;
         console.error('[KLASS vidéo]', message, e);
         throw err;
       });
@@ -1361,7 +1366,9 @@
   // de cette fausse PC — dédupliquées, car l'app ajoute les MÊMES
   // MediaStreamTracks à chaque PC du salon.
   function rejoindreLiveKit(pc) {
+    diagVideo.liveKitEtape = 'rejoindreLiveKit';
     return livekitPromise.then(function (lk) {
+      diagVideo.liveKitEtape = 'sdk ok';
       var nomRoom = contexteVideo.nomRoom || 'klass-video';
       var identite = contexteVideo.identiteLocale || fabriquerIdentiteSecours();
       var nom = contexteVideo.pseudoLocal || 'Ami';
@@ -1954,6 +1961,7 @@
         errH: diagVideo.erreurHandler,
         pcCrees: diagVideo.pcCrees,
         testPc: diagVideo.testPc,
+        liveKit: diagVideo.liveKitEtape,
         rtcNom: (window.RTCPeerConnection && window.RTCPeerConnection.name) || '?',
         rtcEstFausse: window.RTCPeerConnection === FausseRTCPeerConnection,
         pcNatif: {
@@ -2130,7 +2138,8 @@
             '\nonmsgSet=' + e.onmsgSet + ' onmsg=' + e.onmsg + ' pcCrees=' + e.pcCrees + ' errH=' + (e.errH || 'aucune') +
             '\ndernierOnmsg=' + JSON.stringify(e.dernierOnmsg) +
             '\nrtc=' + e.rtcNom + ' rtcFausse=' + e.rtcEstFausse + ' pcNatif=' + JSON.stringify(e.pcNatif) +
-            '\ntestPc=' + (e.testPc || '?');
+            '\ntestPc=' + (e.testPc || '?') +
+            '\nliveKit=' + (e.liveKit || '?');
         } catch (err) {}
       }, 1000);
     } catch (e) {}
